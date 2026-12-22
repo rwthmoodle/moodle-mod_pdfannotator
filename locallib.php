@@ -51,9 +51,14 @@ function pdfannotator_display_embed($pdfannotator, $cm, $course, $file, $page = 
     $pdfannotator->revision = 1;
 
     $context = context_module::instance($cm->id);
-    $path = '/' . $context->id . '/mod_pdfannotator/content/' . $pdfannotator->revision . $file->get_filepath() . $file->get_filename();
-    $fullurl = file_encode_url($CFG->wwwroot . '/pluginfile.php', $path, false);
-
+    $fullurl = moodle_url::make_pluginfile_url(
+        $context->id,
+        'mod_pdfannotator',
+        'content',
+        $pdfannotator->revision,
+        $file->get_filepath(),
+        $file->get_filename()
+    )->out(false);
     $documentobject = new stdClass();
     $documentobject->annotatorid = $pdfannotator->id;
     $documentobject->fullurl = $fullurl;
@@ -140,6 +145,8 @@ function pdfannotator_get_editor_options($context) {
 }
 
 function pdfannotator_get_relativelink($content, $commentid, $context) {
+    //Ensure comment content is a string before passing it to preg_match() to prevent PHP deprecation warnings.
+    $content = (string) $content;
     preg_match('/@@PLUGINFILE@@/', $content, $matches);
     if ($matches) {
         $relativelink = file_rewrite_pluginfile_urls($content, 'pluginfile.php', $context->id, 'mod_pdfannotator', 'post', $commentid);
@@ -199,7 +206,12 @@ function pdfannotator_split_content_image($content, $res, $itemid, $context=null
         $imgstr = substr($content, $imgposstart, $imgposend - $imgposstart + 1);
         $laststr = substr($content, $imgposend + 1, $offsetlength - $imgposend);
 
-        preg_match('/(https...{1,}[.]((gif)|(jpe)g*|(jpg)|(png)|(svg)|(svgz)))/i', $imgstr, $url);
+        // Mitigate SSRF vulnerabilities by preventing server-side fetching of externally supplied image URLs. Resolve images only
+        // from Moodle's stored files and validate image URLs before accessing them.
+        preg_match('/(https?...{1,}[.]((gif)|(jpe)g*|(jpg)|(png)|(svg)|(svgz)))/i', $imgstr, $url);
+        if (empty($url[0])) {
+            throw new \moodle_exception('error:findimage', 'pdfannotator');
+        }
         preg_match('/(gif)|(jpe)g*|(jpg)|(png)|(svg)|(svgz)/i', $url[0], $format);
         if (!$format) {
             throw new \moodle_exception('error:unsupportedextension', 'pdfannotator');
@@ -229,23 +241,16 @@ function pdfannotator_split_content_image($content, $res, $itemid, $context=null
                 $data['filepath'] = $tempinfo['filepath'];
                 $data['filesize'] = $tempinfo['filesize'];
                 $data['imagestorage'] = 'intern';
-            } else if (!str_contains($CFG->wwwroot, $url[0])) {
-                $data['imagestorage'] = 'extern';
-                $data['format'] = $format[0];
-                $imgcontent = @file_get_contents($url[0]);
-                if ($imgcontent) {
-                    $data['image'] = 'data:image/' . $format[0] . ";base64," . base64_encode($imgcontent);
-                } else {
-                    throw new Exception(get_string('error:findimage', 'pdfannotator', $encodedurl));
-                }
             } else {
                 throw new Exception(get_string('error:findimage', 'pdfannotator', $encodedurl));
             }
             preg_match('/height=[0-9]+/', $imgstr, $height);
+            // Prevent fetching image metadata from  externally supplied URLs. Determine image dimensions from locally stored
+
             if ($height) {
                 $data['imageheight'] = str_replace("\"", "", explode('=', $height[0])[1]);
-            } else if (!$height && $data['imagestorage'] === 'extern') {
-                $imagemetadata = getimagesize($url[0]);
+            } else if ($tempinfo) {
+                $imagemetadata = getimagesizefromstring($tempinfo['filecontent']);
                 $data['imageheight'] = $imagemetadata[1];
             } else {
                 throw new Exception(get_string('error:getimageheight', 'pdfannotator', $encodedurl));
@@ -253,8 +258,8 @@ function pdfannotator_split_content_image($content, $res, $itemid, $context=null
             preg_match('/width=[0-9]+/', $imgstr, $width);
             if ($width) {
                 $data['imagewidth'] = str_replace("\"", "", explode('=', $width[0])[1]);
-            } else if (!$width && $data['imagestorage'] === 'extern') {
-                $imagemetadata = getimagesize($url[0]);
+            } else if ($tempinfo) {
+                $imagemetadata = getimagesizefromstring($tempinfo['filecontent']);
                 $data['imagewidth'] = $imagemetadata[0];
             } else {
                 throw new Exception(get_string('error:getimagewidth', 'pdfannotator', $encodedurl));
@@ -654,11 +659,16 @@ function pdfannotator_format_notification_message_html($course, $cm, $context, $
 function pdfannotator_get_clicktoopen($file, $revision, $extra = '') {
     global $CFG;
 
-    $filename = $file->get_filename();
-    $path = '/' . $file->get_contextid() . '/mod_pdfannotator/content/' . $revision . $file->get_filepath() . $file->get_filename();
-    $fullurl = file_encode_url($CFG->wwwroot . '/pluginfile.php', $path, false);
+    $fullurl = moodle_url::make_pluginfile_url(
+        $file->get_contextid(),
+        'mod_pdfannotator',
+        'content',
+        $revision,
+        $file->get_filepath(),
+        $file->get_filename()
+    )->out(false);
 
-    $string = get_string('clicktoopen2', 'pdfannotator', "<a href=\"$fullurl\" $extra>$filename</a>");
+    $string = get_string('clicktoopen2', 'pdfannotator', "<a href=\"$fullurl\" $extra>$file->get_filename()</a>");
 
     return $string;
 }
@@ -669,11 +679,17 @@ function pdfannotator_get_clicktoopen($file, $revision, $extra = '') {
 function pdfannotator_get_clicktodownload($file, $revision) {
     global $CFG;
 
-    $filename = $file->get_filename();
-    $path = '/' . $file->get_contextid() . '/mod_pdfannotator/content/' . $revision . $file->get_filepath() . $file->get_filename();
-    $fullurl = file_encode_url($CFG->wwwroot . '/pluginfile.php', $path, true);
+    $fullurl = moodle_url::make_pluginfile_url(
+        $file->get_contextid(),
+        'mod_pdfannotator',
+        'content',
+        $revision,
+        $file->get_filepath(),
+        $file->get_filename(),
+        true
+    )->out(false);
 
-    $string = get_string('clicktodownload', 'pdfannotator', "<a href=\"$fullurl\">$filename</a>");
+    $string = get_string('clicktodownload', 'pdfannotator', "<a href=\"$fullurl\">$file->get_filename()</a>");
 
     return $string;
 }
